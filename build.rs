@@ -293,6 +293,41 @@ int main() {
     );
 }
 
+/// CMake's build parallelism must be set on the Config itself: cmake-rs
+/// supplies its own --parallel argument and can override environment values.
+fn native_build_jobs() -> usize {
+    if let Ok(value) = env::var("OSR_BUILD_JOBS") {
+        let jobs = value.parse::<usize>().expect("OSR_BUILD_JOBS must be a positive integer");
+        assert!((1..=64).contains(&jobs), "OSR_BUILD_JOBS must be between 1 and 64");
+        return jobs;
+    }
+    // Large C++23 template translation units use significant memory. Use a
+    // conservative memory budget, but no longer restrict large builders to 2.
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    #[cfg(target_os = "linux")]
+    let memory_jobs = {
+        // cgroup v2 limits take precedence over host RAM in CI/containers.
+        let cgroup = fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let meminfo = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|kb| kb * 1024));
+        let usable = match (cgroup, meminfo) {
+            (Some(c), Some(m)) => Some(c.min(m)),
+            (Some(c), None) => Some(c),
+            (None, m) => m,
+        };
+        usable.map(|bytes| (bytes / (2 * 1024 * 1024 * 1024)).max(1) as usize)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let memory_jobs: Option<usize> = None;
+    cpus.min(memory_jobs.unwrap_or(cpus)).clamp(1, 16)
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=CXX");
     require_cxx23_library();
@@ -306,6 +341,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OSR_GIT_URL");
     println!("cargo:rerun-if-env-changed=OSR_REV");
     println!("cargo:rerun-if-env-changed=OSR_BUILD_JOBS");
+    println!("cargo:rerun-if-env-changed=CMAKE_GENERATOR");
 
     // Generate the header before CMake compiles router.cc.
     let mut bridge = cxx_build::bridge("src/lib.rs");
@@ -453,6 +489,15 @@ set_target_properties(catenary_osr_bridge PROPERTIES
     .expect("late cmake include");
 
     let mut config = cmake::Config::new(&source);
+    // Prefer Ninja for low-overhead parallel builds, while respecting explicit
+    // CMAKE_GENERATOR and gracefully retaining Makefiles if Ninja is absent.
+    if env::var_os("CMAKE_GENERATOR").is_none()
+        && Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success())
+    {
+        config.generator("Ninja");
+    }
+    let native_jobs = native_build_jobs();
+    config.build_arg(format!("-j{native_jobs}"));
     config
         .build_target("catenary_osr_bridge")
         .define("CMAKE_PROJECT_INCLUDE", &project)
@@ -473,18 +518,7 @@ set_target_properties(catenary_osr_bridge PROPERTIES
         .define("CMAKE_CXX_FLAGS_DEBUG", "-O0 -g0")
         .define("CMAKE_C_FLAGS_DEBUG", "-O0 -g0");
 
-    // Large C++23 templates can exhaust RAM under unbounded Make/CMake -j.
-    // Default to two native workers; callers may tune OSR_BUILD_JOBS.
-    let native_jobs = env::var("OSR_BUILD_JOBS").unwrap_or_else(|_| "2".to_owned());
-    let parsed_jobs = native_jobs
-        .parse::<usize>()
-        .expect("OSR_BUILD_JOBS must be a positive integer");
-    assert!(
-        (1..=64).contains(&parsed_jobs),
-        "OSR_BUILD_JOBS must be between 1 and 64"
-    );
-    println!("cargo:warning=Building OSR with {parsed_jobs} native jobs (-O0 -g0 in Debug)");
-    config.env("CMAKE_BUILD_PARALLEL_LEVEL", &native_jobs);
+    println!("cargo:warning=Building OSR with {native_jobs} native jobs (-O0 -g0 in Debug)");
 
     // OSR's .pkg pins git@github.com dependencies. CI must clone over HTTPS.
     // CMake's pkg download and source dependency fetch run as subprocesses.
