@@ -10,10 +10,12 @@ Requirements: a C++23 toolchain, CMake, Git, a working linker and OSR's
 native `pkg` build dependencies.
 
 Native dependencies are compiled from source. This can take substantial time on a
-first build, especially on laptops. By default the bridge uses two native build
-jobs and disables bulky debug symbols for OSR's C/C++ dependencies. You can set
-`OSR_BUILD_JOBS=1` on memory-constrained machines, or increase it when RAM
-allows. Repeated builds reuse the Cargo/CMake output and fetched dependencies.
+first build, especially on laptops. The bridge uses Ninja when installed (unless
+`CMAKE_GENERATOR` is set), and selects native build parallelism from available
+CPU and Linux memory, budgeting about 2 GiB per native job and capping the
+automatic selection at 16. Set `OSR_BUILD_JOBS` (1-64) to override this.
+Debug native builds disable bulky debug symbols and compiler optimization.
+Repeated builds reuse the Cargo/CMake output and fetched dependencies.
  For a reproducible production build, pass
 a known revision via `OSR_SOURCE_DIR` or `OSR_REV`.
 
