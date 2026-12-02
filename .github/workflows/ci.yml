@@ -19,6 +19,8 @@ jobs:
     env:
       CC: gcc-14
       CXX: g++-14
+      CMAKE_GENERATOR: Ninja
+      OSR_BUILD_JOBS: '2'
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
